@@ -1805,6 +1805,253 @@ async def chat_stream(request: Request, stream_request: ChatRequest):
     )
 
 
+# =============================================================================
+# LANGGRAPH V2 ENDPOINT
+# =============================================================================
+
+@app.post("/chat/v2")
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
+async def chat_v2(request: Request, chat_request: ChatRequest):
+    """
+    LangGraph-based chat endpoint (v2) with history persistence.
+
+    This endpoint uses LangGraph StateGraph for:
+    - Intent classification (Gemini-powered)
+    - Parallel product search
+    - Template-based responses (fast)
+    - Conversation history persistence
+
+    Expected latency: 0.5-3s (vs 10-15s for v1)
+    """
+    import time
+    start_time = time.time()
+
+    try:
+        # Import LangGraph components
+        from graph import run_graph
+        from graph.nodes.product_search import set_db
+
+        # Set MongoDB connection for graph
+        if settings.mongodb_uri:
+            from pymongo import MongoClient
+            sync_client = MongoClient(settings.mongodb_uri)
+            sync_db = sync_client[settings.mongodb_database]
+            set_db(sync_db)
+
+        # Set user context for tools (enables user profile access)
+        _current_user_id.set(chat_request.user_id)
+
+        # Load existing history for context
+        history, session_id, summary = await conversation_store.load_history(
+            chat_request.user_id,
+            session_id=chat_request.session_id
+        )
+        logger.info(f"📚 V2: Loaded {len(history)} history entries for user={chat_request.user_id}")
+
+        # Convert Gemini format to LangChain format for LangGraph
+        # Gemini: {'role': 'user/model', 'parts': [{'text': '...'}]}
+        # LangChain: {'role': 'user/assistant', 'content': '...'}
+        langchain_history = []
+        for msg in history:
+            role = msg.get("role", "user")
+            # Extract text from parts
+            parts = msg.get("parts", [])
+            content = parts[0].get("text", "") if parts else ""
+            # Convert 'model' role to 'assistant' for LangChain
+            lc_role = "assistant" if role == "model" else role
+            langchain_history.append({"role": lc_role, "content": content})
+        
+        logger.info(f"📝 V2: Converted {len(langchain_history)} messages for LangGraph")
+
+        # Run graph
+        logger.info(f"🚀 V2: user={chat_request.user_id}, message='{chat_request.message[:50]}'")
+        result = run_graph(
+            user_id=chat_request.user_id,
+            message=chat_request.message,
+            session_id=session_id or chat_request.session_id,
+            conversation_history=langchain_history
+        )
+
+        # Save to history
+        response_text = result.get("response", "")
+        new_history_entry = [
+            {"role": "user", "parts": [{"text": chat_request.message}]},
+            {"role": "model", "parts": [{"text": response_text}]}
+        ]
+        updated_history = history + new_history_entry
+
+        final_session_id = session_id or chat_request.session_id or str(uuid.uuid4())
+        await conversation_store.save_history(
+            user_id=chat_request.user_id,
+            session_id=final_session_id,
+            history=updated_history,
+            metadata={"last_intent": result.get("intent")}
+        )
+        logger.info(f"💾 V2: Saved history, now {len(updated_history)} entries")
+
+        elapsed = time.time() - start_time
+        logger.info(f"⏱️ V2 completed in {elapsed:.2f}s")
+
+        # Format quick replies
+        quick_replies = [
+            {"title": qr, "payload": qr}
+            for qr in result.get("quick_replies", [])
+        ]
+
+        # Add TIP tag if present
+        tip = result.get("tip", "")
+        if tip:
+            response_text += f"\n\n[TIP]\n{tip}\n[/TIP]"
+
+        return ChatResponse(
+            response_text_geo=response_text,
+            quick_replies=quick_replies,
+            success=True
+        )
+
+    except Exception as e:
+        error_id = uuid.uuid4().hex[:8]
+        logger.error(f"❌ V2 error [{error_id}]: {e}", exc_info=True)
+        return ChatResponse(
+            response_text_geo="დაფიქსირდა შეცდომა. გთხოვთ სცადოთ თავიდან.",
+            success=False,
+            error=f"internal_error:{error_id}"
+        )
+
+
+# =============================================================================
+# LANGGRAPH V2 STREAMING ENDPOINT
+# =============================================================================
+
+@app.post("/chat/v2/stream")
+@limiter.limit(f"{settings.rate_limit_per_minute}/minute")
+async def chat_v2_stream(request: Request, chat_request: ChatRequest):
+    """
+    SSE Streaming version of LangGraph chat endpoint.
+    
+    Sends real-time updates:
+    - {"type": "thinking", "step": "..."}  - Processing steps
+    - {"type": "chunk", "text": "..."}     - Response text chunks
+    - {"type": "quick_replies", "data": [...]} - Quick replies
+    - {"type": "done", "elapsed": X.XX}    - Completion signal
+    """
+    import time
+    import asyncio
+    import json
+    start_time = time.time()
+
+    async def generate():
+        try:
+            # Import LangGraph components
+            from graph import run_graph
+            from graph.nodes.product_search import set_db
+
+            # Send initial thinking state
+            yield f"data: {json.dumps({'type': 'thinking', 'step': 'მზადდება...'})}\n\n"
+
+            # Set MongoDB connection for graph
+            if settings.mongodb_uri:
+                from pymongo import MongoClient
+                sync_client = MongoClient(settings.mongodb_uri)
+                sync_db = sync_client[settings.mongodb_database]
+                set_db(sync_db)
+
+            # Set user context
+            _current_user_id.set(chat_request.user_id)
+
+            yield f"data: {json.dumps({'type': 'thinking', 'step': 'ისტორია იტვირთება...'})}\n\n"
+
+            # Load history
+            history, session_id, summary = await conversation_store.load_history(
+                chat_request.user_id,
+                session_id=chat_request.session_id
+            )
+            logger.info(f"📚 V2 Stream: Loaded {len(history)} history entries")
+
+            # Convert format
+            langchain_history = []
+            for msg in history:
+                role = msg.get("role", "user")
+                parts = msg.get("parts", [])
+                content = parts[0].get("text", "") if parts else ""
+                lc_role = "assistant" if role == "model" else role
+                langchain_history.append({"role": lc_role, "content": content})
+
+            yield f"data: {json.dumps({'type': 'thinking', 'step': 'შეკითხვა ანალიზდება...'})}\n\n"
+            await asyncio.sleep(0.1)  # Allow frontend to update
+
+            # Run graph (this is the slow part)
+            logger.info(f"🚀 V2 Stream: Running graph for message='{chat_request.message[:50]}'")
+            
+            yield f"data: {json.dumps({'type': 'thinking', 'step': 'პროდუქტები იძებნება...'})}\n\n"
+            
+            result = run_graph(
+                user_id=chat_request.user_id,
+                message=chat_request.message,
+                session_id=session_id or chat_request.session_id,
+                conversation_history=langchain_history
+            )
+
+            yield f"data: {json.dumps({'type': 'thinking', 'step': 'პასუხი მზადდება...'})}\n\n"
+
+            # Get response
+            response_text = result.get("response", "")
+            
+            # Add TIP if present
+            tip = result.get("tip", "")
+            if tip:
+                response_text += f"\n\n[TIP]\n{tip}\n[/TIP]"
+
+            # Stream response in chunks (simulate streaming for better UX)
+            chunk_size = 50  # characters per chunk
+            for i in range(0, len(response_text), chunk_size):
+                chunk = response_text[i:i+chunk_size]
+                yield f"data: {json.dumps({'type': 'chunk', 'text': chunk})}\n\n"
+                await asyncio.sleep(0.02)  # Small delay for smooth streaming
+
+            # Send quick replies
+            quick_replies = [
+                {"title": qr, "payload": qr}
+                for qr in result.get("quick_replies", [])
+            ]
+            yield f"data: {json.dumps({'type': 'quick_replies', 'data': quick_replies})}\n\n"
+
+            # Save to history
+            new_history_entry = [
+                {"role": "user", "parts": [{"text": chat_request.message}]},
+                {"role": "model", "parts": [{"text": response_text}]}
+            ]
+            updated_history = history + new_history_entry
+            final_session_id = session_id or chat_request.session_id or str(uuid.uuid4())
+            
+            await conversation_store.save_history(
+                user_id=chat_request.user_id,
+                session_id=final_session_id,
+                history=updated_history,
+                metadata={"last_intent": result.get("intent")}
+            )
+
+            elapsed = time.time() - start_time
+            logger.info(f"⏱️ V2 Stream completed in {elapsed:.2f}s")
+            
+            yield f"data: {json.dumps({'type': 'done', 'elapsed': round(elapsed, 2)})}\n\n"
+
+        except Exception as e:
+            error_id = uuid.uuid4().hex[:8]
+            logger.error(f"❌ V2 Stream error [{error_id}]: {e}", exc_info=True)
+            yield f"data: {json.dumps({'type': 'error', 'message': 'დაფიქსირდა შეცდომა', 'id': error_id})}\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
+    )
+
+
 @app.post("/session/clear")
 async def clear_session(user_id: str, authorized: bool = Depends(verify_admin_token)):
     """Clear user session (admin only)"""

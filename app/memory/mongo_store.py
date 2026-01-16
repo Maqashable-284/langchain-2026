@@ -462,9 +462,9 @@ class ConversationStore:
                 doc.get("summary")
             )
 
-        # No existing session - create new
+        # No existing session - create new with provided or generated ID
         import uuid
-        new_session_id = f"session_{uuid.uuid4().hex[:12]}"
+        new_session_id = session_id if session_id else f"session_{uuid.uuid4().hex[:12]}"
         return ([], new_session_id, None)
 
     async def save_history(

@@ -102,7 +102,7 @@ class ContextCacheManager:
     def __init__(
         self,
         client: genai.Client,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = "gemini-3-flash-preview",
         cache_ttl_minutes: int = 60,
     ):
         self.client = client

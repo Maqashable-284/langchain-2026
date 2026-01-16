@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from contextvars import ContextVar
 import logging
 
+from shared.query_translation import QUERY_MAP, translate_query
+
 logger = logging.getLogger(__name__)
 
 # Global context variable for current user_id (async-safe)
@@ -290,52 +292,10 @@ def search_products(
 
         # === STEP 0: Translate Georgian to English FIRST ===
         # This translation is used for BOTH $text and $regex searches
-        query_map = {
-            # Proteins
-            "პროტეინ": ["protein", "whey", "isolate", "casein"],
-            "ვეი": ["whey"],
-            "იზოლატ": ["isolate"],
-            "კაზეინ": ["casein"],
-            # Creatine
-            "კრეატინ": ["creatine"],
-            # Vitamins & Minerals
-            "ვიტამინ": ["vitamin"],
-            "მინერალ": ["mineral", "magnesium", "zinc", "calcium"],
-            "ომეგა": ["omega"],
-            "მაგნიუმ": ["magnesium"],
-            "თუთია": ["zinc"],
-            # Amino Acids
-            "ამინო": ["amino", "bcaa", "eaa"],
-            "bcaa": ["bcaa"],
-            "eaa": ["eaa"],
-            # Pre-workout & Energy
-            "პრევორკაუთ": ["pre-workout", "pre workout", "preworkout"],
-            "ენერგ": ["energy", "caffeine"],
-            "კოფეინ": ["caffeine"],
-            # Mass & Weight
-            "გეინერ": ["gainer", "mass"],
-            "მასა": ["mass", "gainer", "weight"],
-            "წონა": ["weight", "mass"],
-            # Recovery
-            "აღდგენ": ["recovery", "glutamine"],
-            "გლუტამინ": ["glutamine"],
-            # Fat Burners
-            "ცხიმ": ["fat", "burn", "l-carnitine", "carnitine"],
-            "კარნიტინ": ["carnitine", "l-carnitine"],
-            # Collagen
-            "კოლაგენ": ["collagen"],
-        }
-
-        # Check if query is Georgian and translate
-        search_terms = [query.lower()]  # Default: use original query
-        text_search_query = query  # For $text search
-        for geo, eng_list in query_map.items():
-            if geo in query.lower():
-                search_terms = eng_list
-                # For $text search, use the FIRST English term (most specific)
-                text_search_query = eng_list[0]
-                logger.info(f"🔄 Translated '{query}' → $text: '{text_search_query}', $regex terms: {eng_list}")
-                break
+        # Uses centralized QUERY_MAP from shared/query_translation.py
+        search_terms = translate_query(query)
+        text_search_query = search_terms[0] if search_terms else query
+        logger.info(f"🔄 Translated '{query}' → $text: '{text_search_query}', $regex terms: {search_terms}")
 
         # === Phase 1: Try $text search first (indexed, ~10x faster) ===
         # Requires text index: db.products.createIndex({name: "text", name_ka: "text", brand: "text", category: "text"}, {default_language: "none"})

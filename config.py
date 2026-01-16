@@ -26,10 +26,17 @@ class Settings(BaseModel):
     debug: bool = Field(default_factory=lambda: os.getenv("DEBUG", "false").lower() == "true")
 
     # Model Configuration
-    # Question #5: Rate Limits for Gemini 2.5 Flash:
+    # Question #5: Rate Limits for Gemini Flash:
     # - Free tier: 15 RPM, 1M TPM, 1500 RPD
     # - Paid tier: 2000 RPM, 4M TPM (standard), scales with billing
-    model_name: str = "gemini-3-flash-preview"  # Gemini 3 Flash Preview
+    # Main model for V1 chat endpoint
+    model_name: str = Field(
+        default_factory=lambda: os.getenv("MODEL_NAME", "gemini-3-flash-preview")
+    )
+    # Model for V2 LangGraph (intent classification, education responses)
+    langgraph_model_name: str = Field(
+        default_factory=lambda: os.getenv("LANGGRAPH_MODEL_NAME", "gemini-3-flash-preview")
+    )
 
     # Session & Memory
     # Question #1: Memory Persistence - Session TTL

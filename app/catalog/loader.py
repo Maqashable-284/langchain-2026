@@ -63,7 +63,7 @@ class CatalogLoader:
 
     # Create cached content
     cache = genai.caching.CachedContent.create(
-        model="gemini-2.5-flash",
+        model="gemini-3-flash-preview",
         display_name="scoop-catalog",
         system_instruction=SYSTEM_PROMPT,
         contents=[{"role": "user", "parts": [CATALOG_TEXT]}],
